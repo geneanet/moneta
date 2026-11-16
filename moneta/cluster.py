@@ -39,6 +39,10 @@ class MonetaCluster(object):
         self.electionticket = None
         self.pools_watchers = {}
 
+        self.nodes_watcher = None
+        self.pools_watcher = None
+        self.election_watcher = None
+
         self.cluster_joined = False
         self.pools_joined = False
         self.contending_for_lead = False
@@ -106,7 +110,8 @@ class MonetaCluster(object):
             raise Exception("Another node with the same ID already exists in the cluster.")
 
         # Watch for node changes
-        self.zk.ChildrenWatch("/moneta/nodes", self._handle_nodes_update)
+        if not self.nodes_watcher or getattr(self.nodes_watcher, '_stopped', False) is True:
+            self.nodes_watcher = self.zk.ChildrenWatch("/moneta/nodes", self._handle_nodes_update)
 
         # Watch for pool changes
         try:
@@ -114,8 +119,8 @@ class MonetaCluster(object):
         except NodeExistsError:
             pass
         finally:
-            self.pools_watchers = {}
-            self.zk.ChildrenWatch("/moneta/pools", self._handle_pools_update)
+            if not self.pools_watcher or getattr(self.pools_watcher, '_stopped', False) is True:
+                self.pools_watcher = self.zk.ChildrenWatch("/moneta/pools", self._handle_pools_update)
 
         # Set default config if needed
         try:
@@ -180,7 +185,8 @@ class MonetaCluster(object):
 
         logger.info("Contending for lead")
         self.electionticket = self.zk.create('/moneta/election/', self.nodename.encode('utf8'), ephemeral = True, sequence = True, makepath = True)
-        self.zk.ChildrenWatch("/moneta/election", self._handle_election_update)
+        if not self.election_watcher or getattr(self.election_watcher, '_stopped', False) is True:
+            self.election_watcher = self.zk.ChildrenWatch("/moneta/election", self._handle_election_update)
         self.contending_for_lead = True
 
     def quit_leader_election(self):
@@ -265,6 +271,8 @@ class MonetaCluster(object):
 
     def _handle_config_update(self, data, stat):
         """ Handle the shared cluster configuration update """
+        if data is None:
+            return
         data = data.decode('utf8')
         logger.debug("Cluster config update")
         logger.debug("Cluster config : %s", data)

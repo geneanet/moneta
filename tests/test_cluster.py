@@ -35,3 +35,24 @@ class TestMonetaClusterBase(unittest.TestCase):
             self.cluster.stop()
             mock_exit.assert_not_called()
 
+    def test_watchers_are_not_duplicated_on_multiple_joins(self):
+        # First join
+        self.cluster.join_cluster()
+        self.cluster.join_leader_election()
+        self.assertEqual(self.mock_zk.ChildrenWatch.call_count, 3)  # nodes, pools, election
+
+        # Simulate reconnect: flags reset by LOST
+        self.cluster.cluster_joined = False
+        self.cluster.contending_for_lead = False
+
+        # Second join
+        self.cluster.join_cluster()
+        self.cluster.join_leader_election()
+        # ChildrenWatch should still only have been created once for each path
+        self.assertEqual(self.mock_zk.ChildrenWatch.call_count, 3)
+
+    def test_handle_config_update_handles_none_data(self):
+        # Must not raise AttributeError: 'NoneType' object has no attribute 'decode'
+        self.cluster._handle_config_update(None, None)
+
+
