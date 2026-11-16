@@ -8,6 +8,7 @@ from kazoo.exceptions import NodeExistsError, NoNodeError, ConnectionLoss, Sessi
 
 import logging
 import gevent
+import gevent.lock
 
 from moneta import json
 from moneta.scheduler import MonetaScheduler
@@ -43,7 +44,7 @@ class MonetaCluster(object):
         self.pools_watcher = None
         self.election_watcher = None
 
-        self._starting = False
+        self._start_lock = gevent.lock.BoundedSemaphore(1)
         self.cluster_joined = False
         self.pools_joined = False
         self.contending_for_lead = False
@@ -68,26 +69,29 @@ class MonetaCluster(object):
 
     def start(self):
         """ Start the Moneta cluster client: join cluster, pools, contend for lead if necessary """
-        if self._starting:
+        if not self._start_lock.acquire(blocking=False):
             logger.debug("Cluster start already in progress, skipping concurrent run")
             return
 
-        self._starting = True
         try:
-            self.join_cluster()
-            self.join_pools()
+            while self.zk.connected and not (self.cluster_joined and self.pools_joined and (not self.contend_for_lead or self.contending_for_lead)):
+                try:
+                    self.join_cluster()
+                    self.join_pools()
 
-            if self.contend_for_lead:
-                self.join_leader_election()
+                    if self.contend_for_lead:
+                        self.join_leader_election()
 
-            if self.is_leader:
-                self.scheduler.run()
-        except (ConnectionLoss, SessionExpiredError) as e:
-            logger.warning("Zookeeper connection lost while starting cluster: %s. Will retry on reconnect.", e)
-        except Exception:
-            logger.exception("Exception encountered while starting cluster")
+                    if self.is_leader:
+                        self.scheduler.run()
+                except (ConnectionLoss, SessionExpiredError) as e:
+                    logger.warning("Zookeeper connection lost while starting cluster: %s. Retrying...", e)
+                    gevent.sleep(1)
+                except Exception:
+                    logger.exception("Exception encountered while starting cluster. Retrying in 5 seconds...")
+                    gevent.sleep(5)
         finally:
-            self._starting = False
+            self._start_lock.release()
 
 
     def stop(self):
@@ -116,7 +120,7 @@ class MonetaCluster(object):
             logger.info("Joined cluster")
         except NodeExistsError:
             try:
-                data, _ = self.zk.get('/moneta/nodes/%s' % self.nodename)
+                data, _ = self.zk.retry(self.zk.get, '/moneta/nodes/%s' % self.nodename)
                 node_data = json.loads(data.decode('utf8'))
                 if node_data.get('address') == self.addr:
                     self.cluster_joined = True
@@ -124,9 +128,10 @@ class MonetaCluster(object):
                 else:
                     self.cluster_joined = False
                     raise Exception("Another node with ID %s already exists with address %s (our address is %s)." % (self.nodename, node_data.get('address'), self.addr))
-            except (NoNodeError, ConnectionLoss):
-                self.cluster_joined = False
-                raise
+            except NoNodeError:
+                self.zk.retry(self.zk.create, '/moneta/nodes/%s' % self.nodename, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
+                self.cluster_joined = True
+                logger.info("Joined cluster")
 
         # Watch for node changes
         if not self.nodes_watcher or getattr(self.nodes_watcher, '_stopped', False) is True:
@@ -176,13 +181,14 @@ class MonetaCluster(object):
                     logger.info("Joined pool %s", pool)
                 except NodeExistsError:
                     try:
-                        data, _ = self.zk.get('/moneta/pools/%s/%s' % (pool, self.nodename))
+                        data, _ = self.zk.retry(self.zk.get, '/moneta/pools/%s/%s' % (pool, self.nodename))
                         if data.decode('utf8') == self.addr:
                             logger.info("Joined pool %s (reusing existing registration)", pool)
                         else:
                             raise Exception("Unable to join pool %s: another node exists with address %s" % (pool, data.decode('utf8')))
                     except NoNodeError:
-                        pass
+                        self.zk.retry(self.zk.create, '/moneta/pools/%s/%s' % (pool, self.nodename), self.addr.encode('utf8'), ephemeral = True, makepath = True)
+                        logger.info("Joined pool %s", pool)
             self.pools_joined = True
 
         except Exception:
@@ -282,7 +288,7 @@ class MonetaCluster(object):
         nodes = []
         for child in children:
             try:
-                ticket_data = self.zk.get("/moneta/election/%s" % child)[0].decode('utf8')
+                ticket_data = self.zk.retry(self.zk.get, "/moneta/election/%s" % child)[0].decode('utf8')
                 nodes.append(ticket_data)
             except NoNodeError:
                 pass
@@ -323,7 +329,7 @@ class MonetaCluster(object):
 
         for child in children:
             try:
-                nodes[child] = json.loads(self.zk.get('/moneta/nodes/%s' % child)[0].decode('utf8'))
+                nodes[child] = json.loads(self.zk.retry(self.zk.get, '/moneta/nodes/%s' % child)[0].decode('utf8'))
             except NoNodeError:
                 pass
 
