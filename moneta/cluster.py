@@ -4,7 +4,7 @@
 
 from kazoo.client import KazooClient, KazooState
 from kazoo.handlers.gevent import SequentialGeventHandler
-from kazoo.exceptions import NodeExistsError, NoNodeError, ConnectionLoss
+from kazoo.exceptions import NodeExistsError, NoNodeError, ConnectionLoss, SessionExpiredError
 
 import logging
 import gevent
@@ -43,6 +43,7 @@ class MonetaCluster(object):
         self.pools_watcher = None
         self.election_watcher = None
 
+        self._starting = False
         self.cluster_joined = False
         self.pools_joined = False
         self.contending_for_lead = False
@@ -67,6 +68,11 @@ class MonetaCluster(object):
 
     def start(self):
         """ Start the Moneta cluster client: join cluster, pools, contend for lead if necessary """
+        if self._starting:
+            logger.debug("Cluster start already in progress, skipping concurrent run")
+            return
+
+        self._starting = True
         try:
             self.join_cluster()
             self.join_pools()
@@ -76,9 +82,12 @@ class MonetaCluster(object):
 
             if self.is_leader:
                 self.scheduler.run()
+        except (ConnectionLoss, SessionExpiredError) as e:
+            logger.warning("Zookeeper connection lost while starting cluster: %s. Will retry on reconnect.", e)
         except Exception:
             logger.exception("Exception encountered while starting cluster")
-            exit(1)
+        finally:
+            self._starting = False
 
 
     def stop(self):
@@ -102,12 +111,22 @@ class MonetaCluster(object):
 
         # Register node
         try:
-            self.zk.create('/moneta/nodes/%s' % self.nodename, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
+            self.zk.retry(self.zk.create, '/moneta/nodes/%s' % self.nodename, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
             self.cluster_joined = True
             logger.info("Joined cluster")
         except NodeExistsError:
-            self.cluster_joined = False
-            raise Exception("Another node with the same ID already exists in the cluster.")
+            try:
+                data, _ = self.zk.get('/moneta/nodes/%s' % self.nodename)
+                node_data = json.loads(data.decode('utf8'))
+                if node_data.get('address') == self.addr:
+                    self.cluster_joined = True
+                    logger.info("Joined cluster (reusing existing registration for %s)", self.nodename)
+                else:
+                    self.cluster_joined = False
+                    raise Exception("Another node with ID %s already exists with address %s (our address is %s)." % (self.nodename, node_data.get('address'), self.addr))
+            except (NoNodeError, ConnectionLoss):
+                self.cluster_joined = False
+                raise
 
         # Watch for node changes
         if not self.nodes_watcher or getattr(self.nodes_watcher, '_stopped', False) is True:
@@ -115,7 +134,7 @@ class MonetaCluster(object):
 
         # Watch for pool changes
         try:
-            self.zk.create('/moneta/pools')
+            self.zk.retry(self.zk.create, '/moneta/pools')
         except NodeExistsError:
             pass
         finally:
@@ -124,8 +143,8 @@ class MonetaCluster(object):
 
         # Set default config if needed
         try:
-            self.zk.create('/moneta/config', json.dumps(self.config.get_config()).encode('utf8'), makepath = True)
-            logger.info("No cluster config found, default valuess have been set.")
+            self.zk.retry(self.zk.create, '/moneta/config', json.dumps(self.config.get_config()).encode('utf8'), makepath = True)
+            logger.info("No cluster config found, default values have been set.")
         except NodeExistsError:
             pass
 
@@ -153,10 +172,17 @@ class MonetaCluster(object):
             for pool in self.mypools:
                 try:
                     logger.debug("Joining pool %s", pool)
-                    self.zk.create('/moneta/pools/%s/%s' % (pool, self.nodename), self.addr.encode('utf8'), ephemeral = True, makepath = True)
+                    self.zk.retry(self.zk.create, '/moneta/pools/%s/%s' % (pool, self.nodename), self.addr.encode('utf8'), ephemeral = True, makepath = True)
                     logger.info("Joined pool %s", pool)
                 except NodeExistsError:
-                    raise Exception("Unable to join pool %s." % pool)
+                    try:
+                        data, _ = self.zk.get('/moneta/pools/%s/%s' % (pool, self.nodename))
+                        if data.decode('utf8') == self.addr:
+                            logger.info("Joined pool %s (reusing existing registration)", pool)
+                        else:
+                            raise Exception("Unable to join pool %s: another node exists with address %s" % (pool, data.decode('utf8')))
+                    except NoNodeError:
+                        pass
             self.pools_joined = True
 
         except Exception:
@@ -184,7 +210,7 @@ class MonetaCluster(object):
             return
 
         logger.info("Contending for lead")
-        self.electionticket = self.zk.create('/moneta/election/', self.nodename.encode('utf8'), ephemeral = True, sequence = True, makepath = True)
+        self.electionticket = self.zk.retry(self.zk.create, '/moneta/election/', self.nodename.encode('utf8'), ephemeral = True, sequence = True, makepath = True)
         if not self.election_watcher or getattr(self.election_watcher, '_stopped', False) is True:
             self.election_watcher = self.zk.ChildrenWatch("/moneta/election", self._handle_election_update)
         self.contending_for_lead = True

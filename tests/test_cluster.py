@@ -80,5 +80,39 @@ class TestMonetaClusterBase(unittest.TestCase):
         self.assertFalse(self.cluster.is_leader)
         self.cluster.scheduler.stop.assert_called_once()
 
+    def test_start_does_not_exit_on_connection_loss(self):
+        # Configure zk.retry to raise ConnectionLoss (simulate unrecoverable connection drop)
+        self.mock_zk.retry.side_effect = ConnectionLoss("Connection dropped")
+
+        with patch('moneta.cluster.exit') as mock_exit:
+            self.cluster.start()
+            mock_exit.assert_not_called()
+            self.assertFalse(self.cluster._starting)
+
+    def test_concurrent_start_is_prevented(self):
+        self.cluster._starting = True
+        with patch.object(self.cluster, 'join_cluster') as mock_join:
+            self.cluster.start()
+            mock_join.assert_not_called()
+
+    def test_join_cluster_reuses_existing_node_if_address_matches(self):
+        # Simulate zk.retry(zk.create, ...) raising NodeExistsError because it was created in previous attempt
+        self.mock_zk.retry.side_effect = NodeExistsError("Node exists")
+        # zk.get returns our own address
+        self.mock_zk.get.return_value = (b'{"address": "127.0.0.1:32000", "pools": ["default"]}', MagicMock())
+
+        self.cluster.join_cluster()
+        self.assertTrue(self.cluster.cluster_joined)
+
+    def test_join_cluster_fails_if_existing_node_has_different_address(self):
+        self.mock_zk.retry.side_effect = NodeExistsError("Node exists")
+        self.mock_zk.get.return_value = (b'{"address": "192.168.1.100:32000", "pools": ["default"]}', MagicMock())
+
+        with self.assertRaises(Exception) as ctx:
+            self.cluster.join_cluster()
+        self.assertIn("already exists with address", str(ctx.exception))
+        self.assertFalse(self.cluster.cluster_joined)
+
+
 
 
