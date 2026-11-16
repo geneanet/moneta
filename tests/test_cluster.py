@@ -113,6 +113,52 @@ class TestMonetaClusterBase(unittest.TestCase):
         self.assertIn("already exists with address", str(ctx.exception))
         self.assertFalse(self.cluster.cluster_joined)
 
+    def test_2016_flapping_connection_scenario(self):
+        """Replicates the 2016 log scenario:
+        1. Node is running, becomes leader.
+        2. Connection is SUSPENDED -> scheduler paused, is_leader reset.
+        3. Connection is LOST -> all joined flags reset.
+        4. Connection is OK (CONNECTED) -> start() is spawned.
+        5. While start() is executing join_cluster, connection is SUSPENDED and ConnectionLoss occurs.
+           Verified: Moneta does NOT call exit(1), remains alive.
+        6. Connection is OK (CONNECTED) again -> start() succeeds.
+        7. Verified: cluster_joined=True, pools_joined=True, contending_for_lead=True, watchers not duplicated.
+        """
+        self.cluster.scheduler = MagicMock()
+        self.cluster.is_leader = True
+        self.cluster.scheduler.running = True
+
+        # 2. Connection SUSPENDED
+        self.cluster._handle_connection_change(KazooState.SUSPENDED)
+        self.assertFalse(self.cluster.is_leader)
+        self.cluster.scheduler.stop.assert_called_once()
+
+        # 3. Connection LOST
+        self.cluster._handle_connection_change(KazooState.LOST)
+        self.assertFalse(self.cluster.cluster_joined)
+        self.assertFalse(self.cluster.pools_joined)
+        self.assertFalse(self.cluster.contending_for_lead)
+
+        # 4 & 5. Connection CONNECTED, but drops with ConnectionLoss during join
+        self.mock_zk.retry.side_effect = ConnectionLoss("Zookeeper connection lost during start")
+        with patch('moneta.cluster.exit') as mock_exit:
+            self.cluster.start()
+            mock_exit.assert_not_called()
+            self.assertFalse(self.cluster._starting)
+            self.assertFalse(self.cluster.cluster_joined)
+
+        # 6. Connection CONNECTED again and ZK operations succeed
+        self.mock_zk.retry.side_effect = lambda func, *args, **kwargs: func(*args, **kwargs)
+        self.mock_zk.create.return_value = '/moneta/election/0001'
+        self.cluster.start()
+
+        # 7. Verify full recovery
+        self.assertTrue(self.cluster.cluster_joined)
+        self.assertTrue(self.cluster.pools_joined)
+        self.assertTrue(self.cluster.contending_for_lead)
+        self.assertEqual(self.mock_zk.ChildrenWatch.call_count, 3)
+
+
 
 
 
