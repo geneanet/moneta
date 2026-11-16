@@ -4,7 +4,7 @@
 
 from kazoo.client import KazooClient, KazooState
 from kazoo.handlers.gevent import SequentialGeventHandler
-from kazoo.exceptions import NodeExistsError, NoNodeError
+from kazoo.exceptions import NodeExistsError, NoNodeError, ConnectionLoss
 
 import logging
 import gevent
@@ -87,8 +87,7 @@ class MonetaCluster(object):
             self.quit_pools()
             self.quit_cluster()
         except Exception:
-            logger.exception("Exception encountered while stopping cluster cluster")
-            exit(1)
+            logger.exception("Exception encountered while stopping cluster")
 
     def join_cluster(self):
         """ Join Moneta cluster: register node, set up config and pools change callbacks """
@@ -132,7 +131,10 @@ class MonetaCluster(object):
 
         logger.debug("Quitting cluster")
 
-        self.zk.delete('/moneta/nodes/%s' % self.nodename)
+        try:
+            self.zk.delete('/moneta/nodes/%s' % self.nodename)
+        except (NoNodeError, ConnectionLoss):
+            pass
         self.cluster_joined = False
 
         logger.info("Quitted cluster")
@@ -163,7 +165,10 @@ class MonetaCluster(object):
 
         for pool in self.mypools:
             logger.debug("Quitting pool %s", pool)
-            self.zk.delete('/moneta/pools/%s/%s' % (pool, self.nodename))
+            try:
+                self.zk.delete('/moneta/pools/%s/%s' % (pool, self.nodename))
+            except (NoNodeError, ConnectionLoss):
+                pass
             logger.info("Quitted pool %s", pool)
 
         self.pools_joined = False
@@ -187,9 +192,13 @@ class MonetaCluster(object):
             self.scheduler.stop()
 
         logger.info("Abandonning participation in leader election")
-        self.zk.delete(self.electionticket)
-        self.electionticket = None
-        self.contending_for_lead = True
+        if self.electionticket:
+            try:
+                self.zk.delete(self.electionticket)
+            except (NoNodeError, ConnectionLoss):
+                pass
+            self.electionticket = None
+        self.contending_for_lead = False
 
     def get_last_tick(self):
         """ Return the last time the scheduler was run on the cluster """

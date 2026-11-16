@@ -19,3 +19,19 @@ class TestMonetaClusterBase(unittest.TestCase):
         self.assertFalse(self.cluster.pools_joined)
         self.assertFalse(self.cluster.contending_for_lead)
         self.assertFalse(self.cluster.is_leader)
+
+    def test_quit_leader_election_resets_contending_flag(self):
+        self.cluster.contending_for_lead = True
+        self.cluster.electionticket = '/moneta/election/0001'
+        self.cluster.quit_leader_election()
+        self.assertFalse(self.cluster.contending_for_lead)
+        self.assertIsNone(self.cluster.electionticket)
+        self.mock_zk.delete.assert_called_once_with('/moneta/election/0001')
+
+    def test_stop_does_not_call_exit_on_zookeeper_error(self):
+        self.cluster.cluster_joined = True
+        self.mock_zk.delete.side_effect = ConnectionLoss("Connection lost")
+        with patch('moneta.cluster.exit') as mock_exit:
+            self.cluster.stop()
+            mock_exit.assert_not_called()
+
