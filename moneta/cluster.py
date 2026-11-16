@@ -241,6 +241,7 @@ class MonetaCluster(object):
         elif state == KazooState.SUSPENDED:
             logger.warning("Zookeeper connection suspended")
 
+            self.is_leader = False
             if self.scheduler.running:
                 self.scheduler.stop()
 
@@ -252,7 +253,13 @@ class MonetaCluster(object):
         """ Handle leader election events (node joined/quitted the election) """
         children.sort()
 
-        nodes = [self.zk.get("/moneta/election/%s" % child)[0].decode('utf8') for child in children]
+        nodes = []
+        for child in children:
+            try:
+                ticket_data = self.zk.get("/moneta/election/%s" % child)[0].decode('utf8')
+                nodes.append(ticket_data)
+            except NoNodeError:
+                pass
 
         oldleader = self.leader
 
@@ -268,6 +275,11 @@ class MonetaCluster(object):
             logger.info("I am now the leader.")
             self.is_leader = True
             self.scheduler.run()
+        elif self.is_leader and self.leader != self.nodename:
+            logger.info("I am no longer the leader.")
+            self.is_leader = False
+            if self.scheduler.running:
+                self.scheduler.stop()
 
     def _handle_config_update(self, data, stat):
         """ Handle the shared cluster configuration update """

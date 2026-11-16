@@ -55,4 +55,30 @@ class TestMonetaClusterBase(unittest.TestCase):
         # Must not raise AttributeError: 'NoneType' object has no attribute 'decode'
         self.cluster._handle_config_update(None, None)
 
+    def test_suspended_state_resets_is_leader_and_stops_scheduler(self):
+        self.cluster.is_leader = True
+        self.cluster.scheduler = MagicMock()
+        self.cluster.scheduler.running = True
+
+        self.cluster._handle_connection_change(KazooState.SUSPENDED)
+
+        self.assertFalse(self.cluster.is_leader)
+        self.cluster.scheduler.stop.assert_called_once()
+
+    def test_election_update_demotes_previous_leader(self):
+        self.cluster.is_leader = True
+        self.cluster.scheduler = MagicMock()
+        self.cluster.scheduler.running = True
+        self.cluster.nodename = 'node1'
+
+        # Another node is lowest ticket (leader)
+        self.mock_zk.get.side_effect = lambda path: (b'node2', MagicMock())
+
+        self.cluster._handle_election_update(['0001_node2', '0002_node1'])
+
+        self.assertEqual(self.cluster.leader, 'node2')
+        self.assertFalse(self.cluster.is_leader)
+        self.cluster.scheduler.stop.assert_called_once()
+
+
 
