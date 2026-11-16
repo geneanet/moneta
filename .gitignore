@@ -1,5 +1,7 @@
 *.pyc
 build/
 dist/
-moneta_scheduler.egg-info/
+*.egg-info/
 .vscode
+.venv/
+.superpowers/
