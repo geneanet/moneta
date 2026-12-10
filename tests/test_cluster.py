@@ -340,6 +340,34 @@ class TestMonetaClusterBase(unittest.TestCase):
         self.assertEqual(self.cluster.electionticket, '/moneta/election/0000000002')
         self.mock_zk.create.assert_not_called()
 
+    def test_join_cluster_stays_unjoined_if_pools_or_watchers_fail(self):
+        attempts = {'pools': 0}
+
+        def create(path, *args, **kwargs):
+            if path == '/moneta/pools':
+                attempts['pools'] += 1
+                if attempts['pools'] == 1:
+                    raise ConnectionLoss("Transient failure on /moneta/pools")
+            elif path == '/moneta/nodes/node1' and attempts['pools'] >= 1:
+                raise NodeExistsError("Already created")
+            return path
+
+        self.mock_zk.create.side_effect = create
+        self.mock_zk.get.return_value = (
+            b'{"address": "127.0.0.1:32000", "pools": ["default", "web"]}',
+            MagicMock(ephemeralOwner=1234),
+        )
+
+        with self.assertRaises(ConnectionLoss):
+            self.cluster.join_cluster()
+        self.assertFalse(self.cluster.cluster_joined)
+        self.assertIsNone(self.cluster.pools_watcher)
+
+        # Retry completes setup without skipping watchers
+        self.cluster.join_cluster()
+        self.assertTrue(self.cluster.cluster_joined)
+        self.assertIsNotNone(self.cluster.pools_watcher)
+
 
 
 

@@ -144,8 +144,6 @@ class MonetaCluster(object):
         # Register node
         try:
             self.zk.create('/moneta/nodes/%s' % self.nodename, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
-            self._ensure_same_session(session_id)
-            self.cluster_joined = True
             logger.info("Joined cluster")
         except NodeExistsError:
             try:
@@ -154,8 +152,6 @@ class MonetaCluster(object):
                 node_data = json.loads(data.decode('utf8'))
                 if node_data.get('address') == self.addr:
                     if self._owns_ephemeral(stat):
-                        self._ensure_same_session(session_id)
-                        self.cluster_joined = True
                         logger.info("Joined cluster (reusing existing registration for %s)", self.nodename)
                     else:
                         logger.warning("Replacing stale cluster registration for %s", self.nodename)
@@ -164,16 +160,12 @@ class MonetaCluster(object):
                         except NoNodeError:
                             pass
                         self.zk.create(path, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
-                        self._ensure_same_session(session_id)
-                        self.cluster_joined = True
                         logger.info("Joined cluster")
                 else:
                     self.cluster_joined = False
                     raise Exception("Another node with ID %s already exists with address %s (our address is %s)." % (self.nodename, node_data.get('address'), self.addr))
             except NoNodeError:
                 self.zk.create('/moneta/nodes/%s' % self.nodename, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
-                self._ensure_same_session(session_id)
-                self.cluster_joined = True
                 logger.info("Joined cluster")
 
         # Watch for node changes
@@ -185,9 +177,8 @@ class MonetaCluster(object):
             self.zk.create('/moneta/pools')
         except NodeExistsError:
             pass
-        finally:
-            if not self.pools_watcher or getattr(self.pools_watcher, '_stopped', False) is True:
-                self.pools_watcher = self.zk.ChildrenWatch("/moneta/pools", self._handle_pools_update)
+        if not self.pools_watcher or getattr(self.pools_watcher, '_stopped', False) is True:
+            self.pools_watcher = self.zk.ChildrenWatch("/moneta/pools", self._handle_pools_update)
 
         # Set default config if needed
         try:
@@ -195,6 +186,9 @@ class MonetaCluster(object):
             logger.info("No cluster config found, default values have been set.")
         except NodeExistsError:
             pass
+
+        self._ensure_same_session(session_id)
+        self.cluster_joined = True
 
     def quit_cluster(self):
         """ Quit moneta cluster """
