@@ -67,6 +67,10 @@ class MonetaCluster(object):
         """ Connect to the zookeeper cluster """
         self.zk.stop()
 
+    def _owns_ephemeral(self, stat):
+        client_id = self.zk.client_id
+        return client_id is not None and stat.ephemeralOwner == client_id[0]
+
     def start(self):
         """ Start the Moneta cluster client: join cluster, pools, contend for lead if necessary """
         if not self._start_lock.acquire(blocking=False):
@@ -120,11 +124,22 @@ class MonetaCluster(object):
             logger.info("Joined cluster")
         except NodeExistsError:
             try:
-                data, _ = self.zk.retry(self.zk.get, '/moneta/nodes/%s' % self.nodename)
+                path = '/moneta/nodes/%s' % self.nodename
+                data, stat = self.zk.retry(self.zk.get, path)
                 node_data = json.loads(data.decode('utf8'))
                 if node_data.get('address') == self.addr:
-                    self.cluster_joined = True
-                    logger.info("Joined cluster (reusing existing registration for %s)", self.nodename)
+                    if self._owns_ephemeral(stat):
+                        self.cluster_joined = True
+                        logger.info("Joined cluster (reusing existing registration for %s)", self.nodename)
+                    else:
+                        logger.warning("Replacing stale cluster registration for %s", self.nodename)
+                        try:
+                            self.zk.retry(self.zk.delete, path, version=stat.version)
+                        except NoNodeError:
+                            pass
+                        self.zk.retry(self.zk.create, path, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
+                        self.cluster_joined = True
+                        logger.info("Joined cluster")
                 else:
                     self.cluster_joined = False
                     raise Exception("Another node with ID %s already exists with address %s (our address is %s)." % (self.nodename, node_data.get('address'), self.addr))
@@ -177,13 +192,23 @@ class MonetaCluster(object):
             for pool in self.mypools:
                 try:
                     logger.debug("Joining pool %s", pool)
-                    self.zk.retry(self.zk.create, '/moneta/pools/%s/%s' % (pool, self.nodename), self.addr.encode('utf8'), ephemeral = True, makepath = True)
+                    path = '/moneta/pools/%s/%s' % (pool, self.nodename)
+                    self.zk.retry(self.zk.create, path, self.addr.encode('utf8'), ephemeral = True, makepath = True)
                     logger.info("Joined pool %s", pool)
                 except NodeExistsError:
                     try:
-                        data, _ = self.zk.retry(self.zk.get, '/moneta/pools/%s/%s' % (pool, self.nodename))
+                        data, stat = self.zk.retry(self.zk.get, path)
                         if data.decode('utf8') == self.addr:
-                            logger.info("Joined pool %s (reusing existing registration)", pool)
+                            if self._owns_ephemeral(stat):
+                                logger.info("Joined pool %s (reusing existing registration)", pool)
+                            else:
+                                logger.warning("Replacing stale registration for pool %s", pool)
+                                try:
+                                    self.zk.retry(self.zk.delete, path, version=stat.version)
+                                except NoNodeError:
+                                    pass
+                                self.zk.retry(self.zk.create, path, self.addr.encode('utf8'), ephemeral = True, makepath = True)
+                                logger.info("Joined pool %s", pool)
                         else:
                             raise Exception("Unable to join pool %s: another node exists with address %s" % (pool, data.decode('utf8')))
                     except NoNodeError:

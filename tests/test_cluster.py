@@ -10,6 +10,7 @@ class TestMonetaClusterBase(unittest.TestCase):
         with patch('moneta.cluster.KazooClient') as mock_zk_cls:
             self.mock_zk = MagicMock()
             self.mock_zk.connected = True
+            self.mock_zk.client_id = (1234, b'password')
             self.mock_zk.retry.side_effect = lambda func, *args, **kwargs: func(*args, **kwargs)
             mock_zk_cls.return_value = self.mock_zk
             self.cluster = MonetaCluster('node1', '127.0.0.1:32000', 'localhost:2181', pools=['default', 'web'])
@@ -104,10 +105,30 @@ class TestMonetaClusterBase(unittest.TestCase):
         # Simulate zk.create raising NodeExistsError because it was created in previous attempt
         self.mock_zk.create.side_effect = NodeExistsError("Node exists")
         # zk.get returns our own address
-        self.mock_zk.get.return_value = (b'{"address": "127.0.0.1:32000", "pools": ["default"]}', MagicMock())
+        stat = MagicMock(ephemeralOwner=1234)
+        self.mock_zk.get.return_value = (b'{"address": "127.0.0.1:32000", "pools": ["default"]}', stat)
 
         self.cluster.join_cluster()
         self.assertTrue(self.cluster.cluster_joined)
+
+    def test_join_cluster_replaces_matching_registration_owned_by_old_session(self):
+        create_calls = []
+
+        def create(path, *args, **kwargs):
+            create_calls.append(path)
+            if path == '/moneta/nodes/node1' and len([call for call in create_calls if call == path]) == 1:
+                raise NodeExistsError("Stale node exists")
+            return path
+
+        stat = MagicMock(ephemeralOwner=5678, version=3)
+        self.mock_zk.create.side_effect = create
+        self.mock_zk.get.return_value = (b'{"address": "127.0.0.1:32000", "pools": ["default"]}', stat)
+
+        self.cluster.join_cluster()
+
+        self.assertTrue(self.cluster.cluster_joined)
+        self.assertEqual(create_calls.count('/moneta/nodes/node1'), 2)
+        self.mock_zk.delete.assert_called_once_with('/moneta/nodes/node1', version=3)
 
     def test_join_cluster_fails_if_existing_node_has_different_address(self):
         self.mock_zk.create.side_effect = NodeExistsError("Node exists")
@@ -150,6 +171,25 @@ class TestMonetaClusterBase(unittest.TestCase):
         self.cluster.join_pools()
         self.assertTrue(self.cluster.pools_joined)
         self.assertEqual(len(create_calls), 3)
+
+    def test_join_pools_replaces_matching_registration_owned_by_old_session(self):
+        create_calls = []
+
+        def create(path, *args, **kwargs):
+            create_calls.append(path)
+            if path == '/moneta/pools/default/node1' and create_calls.count(path) == 1:
+                raise NodeExistsError("Stale pool node exists")
+            return path
+
+        stat = MagicMock(ephemeralOwner=5678, version=4)
+        self.mock_zk.create.side_effect = create
+        self.mock_zk.get.return_value = (b'127.0.0.1:32000', stat)
+
+        self.cluster.join_pools()
+
+        self.assertTrue(self.cluster.pools_joined)
+        self.assertEqual(create_calls.count('/moneta/pools/default/node1'), 2)
+        self.mock_zk.delete.assert_called_once_with('/moneta/pools/default/node1', version=4)
 
     def test_start_retries_while_connected_until_joined(self):
         attempts = [0]
