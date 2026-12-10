@@ -27,6 +27,8 @@ Tutorial
 ========
 
 A tutorial to setup Moneta and Zookeeper is available at `<doc/setup_tutorial.en.rst>`_.
+For local failure testing, a complete automated E2E suite is available in
+`<test-e2e/README.rst>`_.
 
 API
 ===

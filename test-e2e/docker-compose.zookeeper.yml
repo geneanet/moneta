@@ -1,0 +1,68 @@
+services:
+  zk1:
+    image: zookeeper:3.9
+    container_name: moneta-zk-1
+    restart: unless-stopped
+    hostname: zk1
+    ports:
+      - "127.0.0.1:2181:2181"
+    environment:
+      ZOO_MY_ID: 1
+      ZOO_SERVERS: server.1=zk1:2888:3888;2181 server.2=zk2:2888:3888;2181 server.3=zk3:2888:3888;2181
+      ZOO_4LW_COMMANDS_WHITELIST: ruok,srvr
+    volumes:
+      - zk1-data:/data
+      - zk1-log:/datalog
+    healthcheck:
+      test: ["CMD", "zkServer.sh", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  zk2:
+    image: zookeeper:3.9
+    container_name: moneta-zk-2
+    restart: unless-stopped
+    hostname: zk2
+    ports:
+      - "127.0.0.1:2182:2181"
+    environment:
+      ZOO_MY_ID: 2
+      ZOO_SERVERS: server.1=zk1:2888:3888;2181 server.2=zk2:2888:3888;2181 server.3=zk3:2888:3888;2181
+      ZOO_4LW_COMMANDS_WHITELIST: ruok,srvr
+    volumes:
+      - zk2-data:/data
+      - zk2-log:/datalog
+    healthcheck:
+      test: ["CMD", "zkServer.sh", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  zk3:
+    image: zookeeper:3.9
+    container_name: moneta-zk-3
+    restart: unless-stopped
+    hostname: zk3
+    ports:
+      - "127.0.0.1:2183:2181"
+    environment:
+      ZOO_MY_ID: 3
+      ZOO_SERVERS: server.1=zk1:2888:3888;2181 server.2=zk2:2888:3888;2181 server.3=zk3:2888:3888;2181
+      ZOO_4LW_COMMANDS_WHITELIST: ruok,srvr
+    volumes:
+      - zk3-data:/data
+      - zk3-log:/datalog
+    healthcheck:
+      test: ["CMD", "zkServer.sh", "status"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  zk1-data:
+  zk1-log:
+  zk2-data:
+  zk2-log:
+  zk3-data:
+  zk3-log:

@@ -1,0 +1,70 @@
+x-moneta: &moneta
+  build:
+    context: ..
+    dockerfile: test-e2e/Dockerfile
+  restart: unless-stopped
+  depends_on:
+    zk1:
+      condition: service_healthy
+    zk2:
+      condition: service_healthy
+    zk3:
+      condition: service_healthy
+
+services:
+  moneta1:
+    <<: *moneta
+    container_name: moneta-node-1
+    hostname: moneta1
+    command:
+      - moneta
+      - --listen
+      - moneta1:32000
+      - --nodename
+      - moneta1
+      - --zookeeper
+      - zk1:2181
+      - zk2:2181
+      - zk3:2181
+      - --loglevel
+      - debug
+    ports:
+      - "127.0.0.1:3211:32000"
+
+  moneta2:
+    <<: *moneta
+    container_name: moneta-node-2
+    hostname: moneta2
+    command:
+      - moneta
+      - --listen
+      - moneta2:32000
+      - --nodename
+      - moneta2
+      - --zookeeper
+      - zk1:2181
+      - zk2:2181
+      - zk3:2181
+      - --loglevel
+      - debug
+    ports:
+      - "127.0.0.1:3212:32000"
+
+  moneta3:
+    <<: *moneta
+    container_name: moneta-node-3
+    hostname: moneta3
+    command:
+      - moneta
+      - --listen
+      - moneta3:32000
+      - --nodename
+      - moneta3
+      - --zookeeper
+      - zk1:2181
+      - zk2:2181
+      - zk3:2181
+      - --loglevel
+      - debug
+    ports:
+      - "127.0.0.1:3213:32000"
