@@ -84,11 +84,11 @@ class TestMonetaClusterBase(unittest.TestCase):
         self.cluster.scheduler.stop.assert_called_once()
 
     def test_start_does_not_exit_on_connection_loss(self):
-        # Configure zk.retry to raise ConnectionLoss and simulate dropped connection
-        def mock_retry_loss(*args, **kwargs):
+        # Configure zk.create to raise ConnectionLoss and simulate dropped connection
+        def mock_create_loss(*args, **kwargs):
             self.mock_zk.connected = False
             raise ConnectionLoss("Connection dropped")
-        self.mock_zk.retry.side_effect = mock_retry_loss
+        self.mock_zk.create.side_effect = mock_create_loss
 
         with patch('moneta.cluster.exit') as mock_exit:
             self.cluster.start()
@@ -141,15 +141,13 @@ class TestMonetaClusterBase(unittest.TestCase):
 
     def test_join_cluster_recreates_node_if_ghost_node_disappears(self):
         create_calls = []
-        def mock_retry(func, *args, **kwargs):
-            if func == self.mock_zk.create:
-                create_calls.append(args[0])
-                if len(create_calls) == 1:
-                    raise NodeExistsError("Ghost exists")
-                return args[0]
-            return func(*args, **kwargs)
+        def mock_create(path, *args, **kwargs):
+            create_calls.append(path)
+            if len(create_calls) == 1:
+                raise NodeExistsError("Ghost exists")
+            return path
 
-        self.mock_zk.retry.side_effect = mock_retry
+        self.mock_zk.create.side_effect = mock_create
         self.mock_zk.get.side_effect = NoNodeError("Ghost disappeared")
 
         self.cluster.join_cluster()
@@ -157,15 +155,13 @@ class TestMonetaClusterBase(unittest.TestCase):
 
     def test_join_pools_creates_node_if_ghost_node_disappears(self):
         create_calls = []
-        def mock_retry(func, *args, **kwargs):
-            if func == self.mock_zk.create:
-                create_calls.append(args[0])
-                if len(create_calls) == 1:
-                    raise NodeExistsError("Ghost pool node")
-                return args[0]
-            return func(*args, **kwargs)
+        def mock_create(path, *args, **kwargs):
+            create_calls.append(path)
+            if len(create_calls) == 1:
+                raise NodeExistsError("Ghost pool node")
+            return path
 
-        self.mock_zk.retry.side_effect = mock_retry
+        self.mock_zk.create.side_effect = mock_create
         self.mock_zk.get.side_effect = NoNodeError("Ghost pool disappeared")
 
         self.cluster.join_pools()
@@ -243,7 +239,7 @@ class TestMonetaClusterBase(unittest.TestCase):
         def mock_flapping_loss(*args, **kwargs):
             self.mock_zk.connected = False
             raise ConnectionLoss("Zookeeper connection lost during start")
-        self.mock_zk.retry.side_effect = mock_flapping_loss
+        self.mock_zk.create.side_effect = mock_flapping_loss
         with patch('moneta.cluster.exit') as mock_exit:
             self.cluster.start()
             mock_exit.assert_not_called()
@@ -251,7 +247,7 @@ class TestMonetaClusterBase(unittest.TestCase):
 
         # 6. Connection CONNECTED again and ZK operations succeed
         self.mock_zk.connected = True
-        self.mock_zk.retry.side_effect = lambda func, *args, **kwargs: func(*args, **kwargs)
+        self.mock_zk.create.side_effect = None
         self.mock_zk.create.return_value = '/moneta/election/0001'
         self.cluster.start()
 
@@ -303,6 +299,46 @@ class TestMonetaClusterBase(unittest.TestCase):
         self.assertFalse(self.cluster.is_leader)
         self.assertEqual(self.cluster.leader, 'node2')
         self.cluster.scheduler.run.assert_not_called()
+
+    def test_join_pools_raises_if_session_changes_mid_join(self):
+        def create(path, *args, **kwargs):
+            if path == '/moneta/pools/default/node1':
+                # Simulate session expiration and reconnect between first and second pool
+                self.mock_zk.client_id = (5678, b'new_password')
+            return path
+
+        self.mock_zk.create.side_effect = create
+
+        with self.assertRaises(SessionExpiredError):
+            self.cluster.join_pools()
+        self.assertFalse(self.cluster.pools_joined)
+
+    def test_join_leader_election_raises_if_session_changes_during_watch_setup(self):
+        self.mock_zk.get_children.return_value = []
+        self.mock_zk.create.return_value = '/moneta/election/0000000001'
+
+        def watch_setup(*args, **kwargs):
+            self.mock_zk.client_id = (5678, b'new_password')
+            return MagicMock(_stopped=False)
+
+        self.mock_zk.ChildrenWatch.side_effect = watch_setup
+
+        with self.assertRaises(SessionExpiredError):
+            self.cluster.join_leader_election()
+        self.assertFalse(self.cluster.contending_for_lead)
+
+    def test_join_leader_election_reuses_existing_ticket_from_same_session(self):
+        self.mock_zk.get_children.return_value = ['0000000001', '0000000002']
+        self.mock_zk.get.side_effect = [
+            (b'node2', MagicMock(ephemeralOwner=9999)),
+            (b'node1', MagicMock(ephemeralOwner=1234)),
+        ]
+
+        self.cluster.join_leader_election()
+
+        self.assertTrue(self.cluster.contending_for_lead)
+        self.assertEqual(self.cluster.electionticket, '/moneta/election/0000000002')
+        self.mock_zk.create.assert_not_called()
 
 
 

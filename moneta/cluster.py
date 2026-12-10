@@ -68,9 +68,17 @@ class MonetaCluster(object):
         """ Connect to the zookeeper cluster """
         self.zk.stop()
 
-    def _owns_ephemeral(self, stat):
+    def _current_session_id(self):
         client_id = self.zk.client_id
-        return client_id is not None and stat.ephemeralOwner == client_id[0]
+        return client_id[0] if client_id is not None else None
+
+    def _owns_ephemeral(self, stat):
+        session_id = self._current_session_id()
+        return session_id is not None and stat.ephemeralOwner == session_id
+
+    def _ensure_same_session(self, session_id):
+        if session_id is None or self._current_session_id() != session_id:
+            raise SessionExpiredError("Zookeeper session changed during cluster registration")
 
     def start(self):
         """ Start the Moneta cluster client: join cluster, pools, contend for lead if necessary """
@@ -130,36 +138,41 @@ class MonetaCluster(object):
         if self.cluster_joined:
             return
 
+        session_id = self._current_session_id()
         logger.debug("Joining cluster")
 
         # Register node
         try:
-            self.zk.retry(self.zk.create, '/moneta/nodes/%s' % self.nodename, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
+            self.zk.create('/moneta/nodes/%s' % self.nodename, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
+            self._ensure_same_session(session_id)
             self.cluster_joined = True
             logger.info("Joined cluster")
         except NodeExistsError:
             try:
                 path = '/moneta/nodes/%s' % self.nodename
-                data, stat = self.zk.retry(self.zk.get, path)
+                data, stat = self.zk.get(path)
                 node_data = json.loads(data.decode('utf8'))
                 if node_data.get('address') == self.addr:
                     if self._owns_ephemeral(stat):
+                        self._ensure_same_session(session_id)
                         self.cluster_joined = True
                         logger.info("Joined cluster (reusing existing registration for %s)", self.nodename)
                     else:
                         logger.warning("Replacing stale cluster registration for %s", self.nodename)
                         try:
-                            self.zk.retry(self.zk.delete, path, version=stat.version)
+                            self.zk.delete(path, version=stat.version)
                         except NoNodeError:
                             pass
-                        self.zk.retry(self.zk.create, path, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
+                        self.zk.create(path, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
+                        self._ensure_same_session(session_id)
                         self.cluster_joined = True
                         logger.info("Joined cluster")
                 else:
                     self.cluster_joined = False
                     raise Exception("Another node with ID %s already exists with address %s (our address is %s)." % (self.nodename, node_data.get('address'), self.addr))
             except NoNodeError:
-                self.zk.retry(self.zk.create, '/moneta/nodes/%s' % self.nodename, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
+                self.zk.create('/moneta/nodes/%s' % self.nodename, json.dumps({ "address": self.addr, "pools": self.mypools}).encode('utf8'), ephemeral = True, makepath = True)
+                self._ensure_same_session(session_id)
                 self.cluster_joined = True
                 logger.info("Joined cluster")
 
@@ -169,7 +182,7 @@ class MonetaCluster(object):
 
         # Watch for pool changes
         try:
-            self.zk.retry(self.zk.create, '/moneta/pools')
+            self.zk.create('/moneta/pools')
         except NodeExistsError:
             pass
         finally:
@@ -178,7 +191,7 @@ class MonetaCluster(object):
 
         # Set default config if needed
         try:
-            self.zk.retry(self.zk.create, '/moneta/config', json.dumps(self.config.get_config()).encode('utf8'), makepath = True)
+            self.zk.create('/moneta/config', json.dumps(self.config.get_config()).encode('utf8'), makepath = True)
             logger.info("No cluster config found, default values have been set.")
         except NodeExistsError:
             pass
@@ -203,32 +216,34 @@ class MonetaCluster(object):
         if self.pools_joined:
             return
 
+        session_id = self._current_session_id()
         try:
             for pool in self.mypools:
                 try:
                     logger.debug("Joining pool %s", pool)
                     path = '/moneta/pools/%s/%s' % (pool, self.nodename)
-                    self.zk.retry(self.zk.create, path, self.addr.encode('utf8'), ephemeral = True, makepath = True)
+                    self.zk.create(path, self.addr.encode('utf8'), ephemeral = True, makepath = True)
                     logger.info("Joined pool %s", pool)
                 except NodeExistsError:
                     try:
-                        data, stat = self.zk.retry(self.zk.get, path)
+                        data, stat = self.zk.get(path)
                         if data.decode('utf8') == self.addr:
                             if self._owns_ephemeral(stat):
                                 logger.info("Joined pool %s (reusing existing registration)", pool)
                             else:
                                 logger.warning("Replacing stale registration for pool %s", pool)
                                 try:
-                                    self.zk.retry(self.zk.delete, path, version=stat.version)
+                                    self.zk.delete(path, version=stat.version)
                                 except NoNodeError:
                                     pass
-                                self.zk.retry(self.zk.create, path, self.addr.encode('utf8'), ephemeral = True, makepath = True)
+                                self.zk.create(path, self.addr.encode('utf8'), ephemeral = True, makepath = True)
                                 logger.info("Joined pool %s", pool)
                         else:
                             raise Exception("Unable to join pool %s: another node exists with address %s" % (pool, data.decode('utf8')))
                     except NoNodeError:
-                        self.zk.retry(self.zk.create, '/moneta/pools/%s/%s' % (pool, self.nodename), self.addr.encode('utf8'), ephemeral = True, makepath = True)
+                        self.zk.create('/moneta/pools/%s/%s' % (pool, self.nodename), self.addr.encode('utf8'), ephemeral = True, makepath = True)
                         logger.info("Joined pool %s", pool)
+            self._ensure_same_session(session_id)
             self.pools_joined = True
 
         except Exception:
@@ -250,15 +265,38 @@ class MonetaCluster(object):
 
         self.pools_joined = False
 
+    def _find_existing_election_ticket(self):
+        try:
+            children = self.zk.get_children('/moneta/election')
+        except NoNodeError:
+            return None
+
+        for child in sorted(children):
+            path = '/moneta/election/%s' % child
+            try:
+                data, stat = self.zk.get(path)
+            except NoNodeError:
+                continue
+            if self._owns_ephemeral(stat) and data.decode('utf8') == self.nodename:
+                return path
+        return None
+
     def join_leader_election(self):
         """ Contend for lead """
         if self.contending_for_lead:
             return
 
+        session_id = self._current_session_id()
         logger.info("Contending for lead")
-        self.electionticket = self.zk.retry(self.zk.create, '/moneta/election/', self.nodename.encode('utf8'), ephemeral = True, sequence = True, makepath = True)
+        existing_ticket = self._find_existing_election_ticket()
+        if existing_ticket:
+            self.electionticket = existing_ticket
+            logger.info("Reusing existing election ticket %s", self.electionticket)
+        else:
+            self.electionticket = self.zk.create('/moneta/election/', self.nodename.encode('utf8'), ephemeral = True, sequence = True, makepath = True)
         if not self.election_watcher or getattr(self.election_watcher, '_stopped', False) is True:
             self.election_watcher = self.zk.ChildrenWatch("/moneta/election", self._handle_election_update)
+        self._ensure_same_session(session_id)
         self.contending_for_lead = True
 
     def quit_leader_election(self):
