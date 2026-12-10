@@ -48,6 +48,7 @@ class MonetaCluster(object):
         self.cluster_joined = False
         self.pools_joined = False
         self.contending_for_lead = False
+        self._election_recheck_needed = False
 
         self.is_leader = False
 
@@ -78,13 +79,27 @@ class MonetaCluster(object):
             return
 
         try:
-            while self.zk.connected and not (self.cluster_joined and self.pools_joined and (not self.contend_for_lead or self.contending_for_lead)):
+            while self.zk.connected and (
+                not (self.cluster_joined and self.pools_joined and (not self.contend_for_lead or self.contending_for_lead))
+                or self._election_recheck_needed
+            ):
                 try:
                     self.join_cluster()
                     self.join_pools()
 
                     if self.contend_for_lead:
                         self.join_leader_election()
+
+                    if self._election_recheck_needed:
+                        if self.contending_for_lead:
+                            try:
+                                children = self.zk.get_children("/moneta/election")
+                                self._handle_election_update(children)
+                            except NoNodeError:
+                                self.contending_for_lead = False
+                                self.electionticket = None
+                                continue
+                        self._election_recheck_needed = False
 
                     if self.is_leader:
                         self.scheduler.run()
@@ -290,6 +305,7 @@ class MonetaCluster(object):
             self.pools_joined = False
             self.cluster_joined = False
             self.contending_for_lead = False
+            self._election_recheck_needed = False
             self.is_leader = False
 
             if self.scheduler.running:
@@ -299,6 +315,8 @@ class MonetaCluster(object):
             logger.warning("Zookeeper connection suspended")
 
             self.is_leader = False
+            if self.contend_for_lead:
+                self._election_recheck_needed = True
             if self.scheduler.running:
                 self.scheduler.stop()
 

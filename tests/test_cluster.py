@@ -261,6 +261,49 @@ class TestMonetaClusterBase(unittest.TestCase):
         self.assertTrue(self.cluster.contending_for_lead)
         self.assertEqual(self.mock_zk.ChildrenWatch.call_count, 3)
 
+    def test_suspended_then_connected_restarts_leader_scheduler(self):
+        self.cluster.cluster_joined = True
+        self.cluster.pools_joined = True
+        self.cluster.contending_for_lead = True
+        self.cluster.is_leader = True
+        self.cluster.leader = 'node1'
+        self.cluster.scheduler = MagicMock()
+        self.cluster.scheduler.running = True
+
+        self.cluster._handle_connection_change(KazooState.SUSPENDED)
+        self.assertFalse(self.cluster.is_leader)
+        self.cluster.scheduler.stop.assert_called_once()
+
+        # Reconnect without session loss: election children are unchanged so ChildrenWatch won't fire
+        self.mock_zk.get_children.return_value = ['0000000001']
+        self.mock_zk.get.return_value = (b'node1', MagicMock())
+        self.cluster.start()
+
+        self.assertTrue(self.cluster.is_leader)
+        self.cluster.scheduler.run.assert_called()
+
+    def test_suspended_then_connected_keeps_follower_demoted(self):
+        self.cluster.cluster_joined = True
+        self.cluster.pools_joined = True
+        self.cluster.contending_for_lead = True
+        self.cluster.is_leader = False
+        self.cluster.leader = 'node2'
+        self.cluster.scheduler = MagicMock()
+        self.cluster.scheduler.running = False
+
+        self.cluster._handle_connection_change(KazooState.SUSPENDED)
+
+        self.mock_zk.get_children.return_value = ['0000000001', '0000000002']
+        self.mock_zk.get.side_effect = [
+            (b'node2', MagicMock()),
+            (b'node1', MagicMock()),
+        ]
+        self.cluster.start()
+
+        self.assertFalse(self.cluster.is_leader)
+        self.assertEqual(self.cluster.leader, 'node2')
+        self.cluster.scheduler.run.assert_not_called()
+
 
 
 
