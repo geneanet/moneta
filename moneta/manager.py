@@ -47,7 +47,7 @@ class MonetaManager(HTTPServer):
         
         while True:
             expire_after = datetime.utcnow().replace(tzinfo = dateutil.tz.tzutc()) - timedelta(seconds = self.watcher_timeout)
-            for (processid, process) in self.running_processes.items():
+            for (processid, process) in list(self.running_processes.items()):
                 if process['last_update'] <  expire_after:
                     logger.warning('Process %s timed out ! Removing from running processes list.', processid)
                     del self.running_processes[processid]
@@ -75,9 +75,15 @@ class MonetaManager(HTTPServer):
         # The task has finished, send the report to the leader
         if 'finished' in data and data['finished']:
             logger.info("Reporting process %s (task %s) execution report to leader", processid, data['task'])
-            ret = self.cluster.query_node(self.cluster.leader, uri = '/tasks/%s/report' % data['task'], method = 'POST', body = data)
+            try:
+                ret = self.cluster.query_node(self.cluster.leader, uri = '/tasks/%s/report' % data['task'], method = 'POST', body = data)
+            except Exception as error:
+                logger.warning("Unable to report process %s (task %s): %s", processid, data['task'], error)
+                return HTTPReply(code = 503)
+
             if ret['code'] != 200:
-                logger.error("Encountered an error while sending process %s (task %s) execution report. Leader returned %d.", processid, data['task'], ret['code'])
+                logger.warning("Encountered an error while sending process %s (task %s) execution report. Leader returned %d.", processid, data['task'], ret['code'])
+                return HTTPReply(code = 503)
             # Remove from the running processes list
             del self.running_processes[processid]
 
