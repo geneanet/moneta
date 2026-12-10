@@ -29,7 +29,7 @@ class MonetaCluster(object):
         self.mypools = pools
         self.contend_for_lead = contend_for_lead
 
-        self.nodes = []
+        self.nodes = {}
         self.pools = {}
         self.leader = None
 
@@ -337,6 +337,7 @@ class MonetaCluster(object):
             self.pools_joined = False
             self.cluster_joined = False
             self.contending_for_lead = False
+            self.electionticket = None
             self._election_recheck_needed = False
             self.is_leader = False
 
@@ -361,12 +362,17 @@ class MonetaCluster(object):
         children.sort()
 
         nodes = []
-        for child in children:
-            try:
-                ticket_data = self.zk.retry(self.zk.get, "/moneta/election/%s" % child)[0].decode('utf8')
-                nodes.append(ticket_data)
-            except NoNodeError:
-                pass
+        try:
+            for child in children:
+                try:
+                    ticket_data = self.zk.get("/moneta/election/%s" % child)[0].decode('utf8')
+                    nodes.append(ticket_data)
+                except NoNodeError:
+                    pass
+        except (ConnectionLoss, SessionExpiredError):
+            if self.election_watcher is not None:
+                self.election_watcher._prior_children = None
+            raise
 
         oldleader = self.leader
 
@@ -401,12 +407,16 @@ class MonetaCluster(object):
     def _handle_nodes_update(self, children):
         """ Handle cluster nodes update (a node joined/quitted the cluster) """
         nodes = {}
-
-        for child in children:
-            try:
-                nodes[child] = json.loads(self.zk.retry(self.zk.get, '/moneta/nodes/%s' % child)[0].decode('utf8'))
-            except NoNodeError:
-                pass
+        try:
+            for child in children:
+                try:
+                    nodes[child] = json.loads(self.zk.get('/moneta/nodes/%s' % child)[0].decode('utf8'))
+                except NoNodeError:
+                    pass
+        except (ConnectionLoss, SessionExpiredError):
+            if self.nodes_watcher is not None:
+                self.nodes_watcher._prior_children = None
+            raise
 
         self.nodes = nodes
 
@@ -417,7 +427,7 @@ class MonetaCluster(object):
         pools_watchers = {}
 
         for pool in pools:
-            if pool in self.pools_watchers:
+            if pool in self.pools_watchers and not getattr(self.pools_watchers[pool], '_stopped', False):
                 pools_watchers[pool] = self.pools_watchers[pool]
             else:
                 logger.debug("Watching pool %s for changes.", pool)

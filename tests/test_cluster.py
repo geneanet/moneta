@@ -368,6 +368,36 @@ class TestMonetaClusterBase(unittest.TestCase):
         self.assertTrue(self.cluster.cluster_joined)
         self.assertIsNotNone(self.cluster.pools_watcher)
 
+    def test_lost_state_clears_electionticket_and_nodes_is_dict(self):
+        self.assertIsInstance(self.cluster.nodes, dict)
+        self.cluster.electionticket = '/moneta/election/0000000001'
+        self.cluster._handle_connection_change(KazooState.LOST)
+        self.assertIsNone(self.cluster.electionticket)
+
+    def test_watcher_callbacks_reset_prior_children_on_connection_loss(self):
+        self.cluster.election_watcher = MagicMock(_prior_children=['0001'])
+        self.cluster.nodes_watcher = MagicMock(_prior_children=['node1'])
+        self.mock_zk.get.side_effect = ConnectionLoss("Dropped during watch callback")
+
+        with self.assertRaises(ConnectionLoss):
+            self.cluster._handle_election_update(['0001'])
+        self.assertIsNone(self.cluster.election_watcher._prior_children)
+
+        with self.assertRaises(ConnectionLoss):
+            self.cluster._handle_nodes_update(['node1'])
+        self.assertIsNone(self.cluster.nodes_watcher._prior_children)
+
+    def test_handle_pools_update_recreates_stopped_pool_watcher(self):
+        stopped_watcher = MagicMock(_stopped=True)
+        new_watcher = MagicMock(_stopped=False)
+        self.cluster.pools_watchers = {'default': stopped_watcher}
+        self.mock_zk.ChildrenWatch.return_value = new_watcher
+
+        self.cluster._handle_pools_update(['default'])
+
+        self.assertIs(self.cluster.pools_watchers['default'], new_watcher)
+        self.mock_zk.ChildrenWatch.assert_called_once()
+
 
 
 
